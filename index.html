@@ -68,7 +68,7 @@
 
     #btn-escuchar.activo { background: var(--verde); }
 
-    /* Ámbar: está respondiendo, el micrófono está apagado. */
+    /* Ámbar mientras responde. */
     #btn-escuchar.hablando { background: var(--hablando); }
 
     /* Solo iPhone: el texto del botón es más largo. */
@@ -84,6 +84,11 @@
       margin: 12px 0 0;
       color: var(--gris);
       font-size: 0.85rem;
+    }
+
+    .aviso-chico {
+      margin-top: 0;
+      font-size: 0.75rem;
     }
 
     .transcripcion {
@@ -276,6 +281,12 @@
     <input id="avisar-escucha" type="checkbox" checked>
     <span>Avisar cuando escuche</span>
   </label>
+
+  <label class="interruptor">
+    <input id="puede-interrumpir" type="checkbox" checked>
+    <span>Puedo interrumpirla</span>
+  </label>
+  <p class="aviso aviso-chico">Necesita audífonos. Si no, se escucha a sí misma.</p>
 
   <label class="buscar" for="selector-voz">Voz</label>
   <select id="selector-voz"></select>
@@ -484,6 +495,7 @@
     const estado = document.getElementById("estado");
     const leerVoz = document.getElementById("leer-voz");
     const avisarEscucha = document.getElementById("avisar-escucha");
+    const puedeInterrumpirEl = document.getElementById("puede-interrumpir");
     const reiniciosEl = document.getElementById("reinicios");
     const buscador = document.getElementById("buscador");
     const bloqueClave = document.getElementById("bloque-clave");
@@ -505,7 +517,8 @@
     let resultadoVisible = null;
     let ultimaCoincidencia = Date.now();
 
-    // True mientras la página está hablando. En ese rato el micrófono va apagado.
+    // True mientras la página está hablando.
+    // Con "Puedo interrumpirla" el micrófono sigue abierto. Si no, se apaga.
     let hablando = false;
 
     // Sirve para que solo el último discurso borre la firma, 2 segundos después.
@@ -524,7 +537,8 @@
     // Safari solo habla si el primer sonido sale de un toque. Una vez por sesión.
     let vozDesbloqueada = false;
 
-    // En iPhone, si el reenganche falla dos veces, el resto de la sesión es a toques.
+    // En iPhone, si el reenganche falla seis veces seguidas, el resto es a toques
+    // hasta que llegue un dictado bueno.
     let fallosReenganche = 0;
     let modoToqueForzado = false;
     let vigilaHasta = 0;
@@ -532,6 +546,27 @@
 
     // El cierre del micrófono lo provocó la propia voz, no el usuario.
     let cierrePorVoz = false;
+
+    // Texto normalizado que está diciendo ahora. Sirve para no oírse.
+    let textoHablando = "";
+    let oracionesEnCurso = [];
+    let indiceEnCurso = 0;
+    let charsEnCurso = 0;
+    let anotarCorte = false;
+    let cortePendiente = false;
+    let preguntaEnCurso = "";
+    let historialYaAnotado = false;
+    let marcaTeEscucho = 0;
+    let olvidoVoz = null;
+
+    // Último onresult, onend u onerror. El latido reinicia si se queda mudo.
+    let ultimoEventoReconocimiento = Date.now();
+
+    // Un instante al empezar a hablar, para que la pregunta ya hecha no la corte.
+    let cortaDesde = 0;
+
+    // Reintentos del arranque: 500 ms, 1 s, 2 s, 4 s y después cada 8 s.
+    let intentoArranque = 0;
 
     // Se cancelan al empezar cada escucha, para que no disparen el turno viejo.
     let temporizadorSilencio = null;
@@ -1288,7 +1323,15 @@
 
     function decirResultado(resultado) {
       if (!resultado) return;
+      const item = resultado.opciones && resultado.opciones[0];
+      preguntaEnCurso = item ? item.pregunta : "";
+      historialYaAnotado = resultado.tipo === "gemini";
+      anotarCorte = true;
       hablar(textoDeResultado(resultado));
+    }
+
+    function puedeInterrumpir() {
+      return !!(puedeInterrumpirEl && puedeInterrumpirEl.checked);
     }
 
     // Corta en . ? ! y se queda con el signo. Un punto entre números no parte.
@@ -1331,11 +1374,30 @@
       }
     }
 
+    // Tras la lectura, el eco tarda un instante en llegar. Después se olvida.
+    function programarOlvidoVoz() {
+      clearTimeout(olvidoVoz);
+      olvidoVoz = setTimeout(function () {
+        olvidoVoz = null;
+        if (hablando) return;
+        textoHablando = "";
+        oracionesEnCurso = [];
+        indiceEnCurso = 0;
+        charsEnCurso = 0;
+      }, 800);
+    }
+
     // "Para" y "silencio" cortan también lo que faltaba por decir.
     function cortarHabla() {
       soltarCola();
       hablando = false;
       cierrePorVoz = false;
+      clearTimeout(olvidoVoz);
+      olvidoVoz = null;
+      textoHablando = "";
+      oracionesEnCurso = [];
+      indiceEnCurso = 0;
+      charsEnCurso = 0;
       pintarBoton();
       if (quiereEscuchar && !(ES_IOS && modoToqueForzado)) {
         setTimeout(function () {
@@ -1346,12 +1408,16 @@
       }
     }
 
-    // Apaga el micrófono, dice el texto y al terminar vuelve a escuchar.
+    // Dice el texto y, al terminar, vuelve a escuchar.
+    // Con el interruptor encendido el micrófono no se cierra: se la puede cortar.
     // La promesa se cumple cuando acaba la última oración.
     function hablar(texto) {
       return new Promise(function (resolve) {
         const oraciones = partirOraciones(texto || "");
+        const cortable = anotarCorte;
+        anotarCorte = false;
         if (!oraciones.length) {
+          cortePendiente = false;
           resolve();
           return;
         }
@@ -1359,8 +1425,16 @@
         soltarCola();
         const turno = ++turnoHabla;
         resolverHabla = resolve;
+        cortePendiente = cortable;
+        clearTimeout(olvidoVoz);
+        olvidoVoz = null;
+        textoHablando = normalizar(texto || "");
+        oracionesEnCurso = oraciones.slice();
+        indiceEnCurso = 0;
+        charsEnCurso = 0;
 
         hablando = true;
+        cortaDesde = Date.now() + 400;
         estado.textContent = "Respondiendo…";
         pintarBoton();
 
@@ -1372,14 +1446,24 @@
           pintarBoton();
         }, duracion);
 
-        // El micrófono se apaga antes de que suene la voz.
+        // Lo ya dictado no debe mezclarse con la respuesta.
+        // El micrófono solo se apaga si no se la puede interrumpir.
+        palabrasFinales = [];
+        ultimoDictado = "";
+        transcripcion.textContent = "";
         cierrePorVoz = false;
         clearTimeout(temporizadorSilencio);
         temporizadorSilencio = null;
-        if (reconocimiento) {
+        if (reconocimiento && !puedeInterrumpir()) {
           try {
             reconocimiento.stop();
             cierrePorVoz = true;
+          } catch (error) {}
+        } else if (reconocimiento && quiereEscuchar && !modoToqueForzado) {
+          // En iPhone el reconocimiento ya se cerró al terminar la pregunta.
+          try {
+            reconocimiento.start();
+            marcarEventoReconocimiento();
           } catch (error) {}
         }
 
@@ -1402,18 +1486,27 @@
           if (resolverHabla === resolve) resolverHabla = null;
 
           hablando = false;
+          cortePendiente = false;
+          // Un momento más, para que el final de su voz no se tome como pregunta.
+          programarOlvidoVoz();
           palabrasFinales = [];
           ultimoDictado = "";
           transcripcion.textContent = "";
           pintarBoton();
 
           // 700 ms después de terminar la respuesta, vuelve a escuchar sola.
+          // Si el micrófono nunca se cerró, un start() alcanza si se había caído.
           if (quiereEscuchar && !(ES_IOS && modoToqueForzado)) {
-            setTimeout(function () {
-              if (hablando || !quiereEscuchar) return;
-              if (ES_IOS && modoToqueForzado) return;
-              prepararReenganche();
-            }, 700);
+            if (puedeInterrumpir()) {
+              estado.textContent = ES_IOS ? "" : "escuchando...";
+              programarReinicio();
+            } else {
+              setTimeout(function () {
+                if (hablando || !quiereEscuchar) return;
+                if (ES_IOS && modoToqueForzado) return;
+                prepararReenganche();
+              }, 700);
+            }
           } else {
             estado.textContent = "";
           }
@@ -1448,13 +1541,27 @@
             return;
           }
 
-          const frase = new SpeechSynthesisUtterance(oraciones[indice]);
+          const actual = oraciones[indice];
+          const frase = new SpeechSynthesisUtterance(actual);
           indice += 1;
+          indiceEnCurso = indice;
+          charsEnCurso = 0;
           frase.lang = IDIOMA;
           frase.rate = velocidad;
           if (vozElegida) frase.voice = vozElegida;
+          frase.onboundary = function (evento) {
+            if (turno !== turnoHabla || termino) return;
+            if (typeof evento.charIndex !== "number") return;
+            let fin = evento.charIndex;
+            if (evento.charLength) fin += evento.charLength;
+            else {
+              while (fin < actual.length && actual.charAt(fin) !== " ") fin += 1;
+            }
+            charsEnCurso = fin;
+          };
           frase.onend = function () {
             if (turno !== turnoHabla || termino) return;
+            charsEnCurso = actual.length;
             if (indice >= oraciones.length) {
               finalizar(false);
               return;
@@ -1542,9 +1649,107 @@
       return true;
     }
 
+    function marcarEventoReconocimiento() {
+      ultimoEventoReconocimiento = Date.now();
+    }
+
+    function textoNuevo(evento) {
+      let texto = "";
+      for (let i = evento.resultIndex; i < evento.results.length; i++) {
+        texto += evento.results[i][0].transcript + " ";
+      }
+      return texto.trim();
+    }
+
+    // El 60 % o más de las palabras oídas están en lo que ella dice: es su eco.
+    function esPropiaVoz(texto) {
+      const oidas = normalizar(texto).split(" ").filter(function (palabra) {
+        return !!palabra;
+      });
+      if (!oidas.length || !textoHablando) return false;
+      const dichas = {};
+      const partes = textoHablando.split(" ");
+      for (let i = 0; i < partes.length; i++) {
+        if (partes[i]) dichas[partes[i]] = true;
+      }
+      let coinciden = 0;
+      for (let i = 0; i < oidas.length; i++) {
+        if (dichas[oidas[i]]) coinciden += 1;
+      }
+      return coinciden / oidas.length >= 0.6;
+    }
+
+    // Oraciones ya dichas, más lo que iba de la oración cortada.
+    function textoAlcanzado() {
+      if (!oracionesEnCurso.length || indiceEnCurso <= 0) return "";
+      const previas = oracionesEnCurso.slice(0, indiceEnCurso - 1);
+      const actual = oracionesEnCurso[indiceEnCurso - 1] || "";
+      if (charsEnCurso > 0) {
+        const corte = actual.slice(0, Math.min(charsEnCurso, actual.length)).trim();
+        if (corte) previas.push(corte);
+      }
+      return previas.join(" ").trim();
+    }
+
+    // No borra la conversación. Deja solo lo que alcanzó a decir.
+    function anotarCorteEnHistorial() {
+      if (!cortePendiente) return;
+      cortePendiente = false;
+      const parcial = textoAlcanzado();
+      if (!parcial) return;
+      const ultimo = historial[historial.length - 1];
+      if (historialYaAnotado && ultimo && ultimo.role === "model" && ultimo.parts && ultimo.parts[0]) {
+        ultimo.parts[0].text = parcial;
+        return;
+      }
+      if (preguntaEnCurso) recordar(preguntaEnCurso, parcial);
+    }
+
+    function anotarVozBuena() {
+      fallosReenganche = 0;
+      if (!modoToqueForzado) return;
+      modoToqueForzado = false;
+      pintarBoton();
+    }
+
+    function cortarPorInterrupcion() {
+      anotarCorteEnHistorial();
+      soltarCola();
+      hablando = false;
+      cierrePorVoz = false;
+      clearTimeout(olvidoVoz);
+      olvidoVoz = null;
+      textoHablando = "";
+      oracionesEnCurso = [];
+      indiceEnCurso = 0;
+      charsEnCurso = 0;
+      pintarBoton();
+      const marca = ++marcaTeEscucho;
+      estado.textContent = "Te escucho";
+      setTimeout(function () {
+        if (marca !== marcaTeEscucho) return;
+        if (hablando || !quiereEscuchar) return;
+        if (estado.textContent === "Te escucho") estado.textContent = "escuchando...";
+      }, 1000);
+    }
+
     function alOir(evento) {
-      // Mientras habla, no guardamos nada de lo que el micrófono todavía alcance a oír.
-      if (hablando) return;
+      marcarEventoReconocimiento();
+      const nuevo = textoNuevo(evento);
+
+      if (hablando) {
+        // Apagado: igual que antes, la voz no se guarda.
+        if (!puedeInterrumpir()) return;
+        if (Date.now() < cortaDesde) return;
+        if (!nuevo || esPropiaVoz(nuevo)) return;
+        anotarVozBuena();
+        if (palabrasUtiles(nuevo).length < 2) return;
+        cortarPorInterrupcion();
+      } else if (nuevo && esPropiaVoz(nuevo)) {
+        return;
+      } else if (nuevo) {
+        anotarVozBuena();
+      }
 
       let provisional = "";
       for (let i = evento.resultIndex; i < evento.results.length; i++) {
@@ -1584,6 +1789,7 @@
     }
 
     function alError(evento) {
+      marcarEventoReconocimiento();
       const codigo = evento.error || "";
 
       if (codigo === "not-allowed" || codigo === "service-not-allowed") {
@@ -1592,11 +1798,8 @@
           anotarFalloReenganche();
           return;
         }
-        quiereEscuchar = false;
-        reinicioPendiente = false;
-        soltarPantalla();
-        pintarBoton();
-        estado.textContent = "";
+        // Sin permiso el micrófono no puede seguir. El botón es el otro corte.
+        detener({ conservarHistorial: true });
         if (ES_IOS && codigo === "not-allowed") {
           mensaje.textContent = "Safari no está dando el micrófono. Revisa Ajustes, Safari, Micrófono, y ponlo en Preguntar o Permitir. También revisa que Siri y Dictado estén activados.";
         } else {
@@ -1605,31 +1808,51 @@
         return;
       }
 
-      // "no-speech" es normal cuando te callas un momento. No mostramos error.
-      if (codigo === "no-speech") programarReinicio();
+      // no-speech, aborted, network, audio-capture o cualquier otro: se reintenta, sin aviso.
+      if (hablando && !puedeInterrumpir()) return;
+      programarReinicio();
     }
 
-    // Safari cortó solo. Si hay respuesta, al terminar de decirla se reengancha sola.
+    // Safari cortó solo. Si nadie respondió, se vuelve a abrir el micrófono.
     function cerrarToqueIos() {
       const dicho = ultimoDictado;
       ultimoDictado = "";
       palabrasFinales = [];
       if (!dicho.trim()) {
-        quedarseEnToque();
+        if (modoToqueForzado) quedarseEnToque();
+        else reabrirEscucha();
         return;
       }
       evaluarVoz(dicho);
       // Si no llegó a hablar, no hay onend que reabra el micrófono.
       // Si Gemini sigue consultando, la respuesta llega después y habla sola.
-      if (!hablando && !consultaAbierta) quedarseEnToque();
+      if (!hablando && !consultaAbierta) {
+        if (modoToqueForzado) quedarseEnToque();
+        else reabrirEscucha();
+      }
     }
 
+    // Solo el modo toque de iPhone. Fuera de eso no se llama.
     function quedarseEnToque() {
-      quiereEscuchar = false;
-      reinicioPendiente = false;
-      soltarPantalla();
-      pintarBoton();
-      estado.textContent = "";
+      if (!modoToqueForzado) return;
+      detener({ conservarHistorial: true });
+    }
+
+    // Vuelve a escuchar sin soltar el botón. 200 ms, para que el cierre anterior termine.
+    function reabrirEscucha() {
+      setTimeout(function () {
+        if (!quiereEscuchar || hablando || consultaAbierta) return;
+        if (modoToqueForzado) return;
+        if (!reconocimiento && !asegurarReconocimiento()) return;
+        reiniciarTurno();
+        try {
+          reconocimiento.start();
+          marcarEventoReconocimiento();
+        } catch (error) {}
+        pintarBoton();
+        estado.textContent = "escuchando...";
+        pedirPantallaEncendida();
+      }, 200);
     }
 
     // Después de la respuesta: avisa y abre el micrófono. En Android, siempre.
@@ -1718,49 +1941,88 @@
       fallosReenganche += 1;
       reengancheMarca = 0;
       vigilaHasta = 0;
-      quiereEscuchar = false;
       reinicioPendiente = false;
-      if (fallosReenganche >= 2) modoToqueForzado = true;
-      soltarPantalla();
-      pintarBoton();
-      estado.textContent = "";
+      if (fallosReenganche >= 6) {
+        modoToqueForzado = true;
+        quedarseEnToque();
+        return;
+      }
+      programarReinicio();
     }
 
     function alTerminar() {
+      marcarEventoReconocimiento();
       // Este cierre lo pidió hablar(), para no oírse. No es un corte de Safari ni de Chrome.
       if (cierrePorVoz) {
         cierrePorVoz = false;
         return;
       }
-      // Si se apagó porque estamos hablando, el reinicio lo hace hablar() al terminar.
-      if (hablando) return;
+      // Si el interruptor está apagado, el reinicio lo hace hablar() al terminar.
+      if (hablando && !puedeInterrumpir()) return;
       if (ES_IOS) {
-        if (quiereEscuchar) cerrarToqueIos();
+        if (!quiereEscuchar) return;
+        if (hablando && puedeInterrumpir()) {
+          programarReinicio();
+          return;
+        }
+        cerrarToqueIos();
         return;
       }
       if (!quiereEscuchar) return;
       programarReinicio();
     }
 
-    // Chrome en el celular corta la escucha solo. Si no tocaste Detener, la reanudamos.
-    // En iPhone no se usa: cada pregunta empieza con un toque.
+    // El navegador corta la escucha solo. Si no tocaste Detener, la reanudamos.
+    // En el modo toque de iPhone no: cada pregunta empieza con un toque.
     function programarReinicio() {
-      if (ES_IOS) return;
-      if (hablando) return;
+      if (modoToqueForzado) return;
+      if (hablando && !puedeInterrumpir()) return;
       if (!quiereEscuchar || reinicioPendiente) return;
       reinicioPendiente = true;
       setTimeout(function () {
         reinicioPendiente = false;
-        if (hablando) return;
+        if (hablando && !puedeInterrumpir()) return;
+        if (modoToqueForzado) return;
         if (!quiereEscuchar || !reconocimiento) return;
         try {
           reconocimiento.start();
+          marcarEventoReconocimiento();
           reinicios += 1;
           mostrarReinicios();
         } catch (error) {
           // A veces start() llega cuando todavía no terminó la vez anterior.
         }
       }, 300);
+    }
+
+    function demoraArranque(fallo) {
+      if (fallo <= 1) return 500;
+      if (fallo === 2) return 1000;
+      if (fallo === 3) return 2000;
+      if (fallo === 4) return 4000;
+      return 8000;
+    }
+
+    function intentarArranque() {
+      if (!quiereEscuchar || !reconocimiento) return;
+      try {
+        reiniciarTurno();
+        reconocimiento.start();
+        intentoArranque = 0;
+        marcarEventoReconocimiento();
+        if (mensaje.textContent.indexOf("No pude iniciar el micrófono") === 0) {
+          mensaje.textContent = "";
+        }
+      } catch (error) {
+        intentoArranque += 1;
+        if (intentoArranque >= 4) {
+          mensaje.textContent = "No pude iniciar el micrófono. Toca Escuchar otra vez.";
+        }
+        setTimeout(function () {
+          if (!quiereEscuchar) return;
+          intentarArranque();
+        }, demoraArranque(intentoArranque));
+      }
     }
 
     function empezar() {
@@ -1772,33 +2034,23 @@
 
       quiereEscuchar = true;
       ultimaCoincidencia = Date.now();
-      reiniciarTurno();
+      intentoArranque = 0;
       pintarBoton();
       estado.textContent = ES_IOS ? "" : "escuchando...";
       pedirPantallaEncendida();
-
-      try {
-        reiniciarTurno();
-        reconocimiento.start();
-      } catch (error) {
-        setTimeout(function () {
-          if (!quiereEscuchar) return;
-          try {
-            reiniciarTurno();
-            reconocimiento.start();
-          } catch (error2) {
-            quiereEscuchar = false;
-            pintarBoton();
-            mensaje.textContent = "No pude iniciar el micrófono. Toca Escuchar otra vez.";
-          }
-        }, 300);
-      }
+      intentarArranque();
     }
 
-    function detener() {
+    // conservarHistorial: el permiso y el modo toque paran la escucha sin borrar la charla.
+    // El botón llama sin argumentos y sí la borra.
+    function detener(opciones) {
+      const conservar = opciones && opciones.conservarHistorial;
       quiereEscuchar = false;
       reinicioPendiente = false;
-      vaciarHistorial();
+      clearTimeout(olvidoVoz);
+      olvidoVoz = null;
+      textoHablando = "";
+      if (!conservar) vaciarHistorial();
       cancelarGemini();
       clearTimeout(temporizadorBusqueda);
       temporizadorBusqueda = null;
@@ -1879,6 +2131,29 @@
 
     setInterval(actualizarDiagnostico, 400);
     actualizarDiagnostico();
+
+    // Si el reconocimiento se queda mudo, lo forzamos. Detener es el único corte.
+    setInterval(function () {
+      if (!quiereEscuchar || hablando || consultaAbierta || modoToqueForzado) return;
+      if (!reconocimiento || reinicioPendiente) return;
+      if (Date.now() - ultimoEventoReconocimiento < 6000) return;
+      reinicioPendiente = true;
+      ultimoEventoReconocimiento = Date.now();
+      try { reconocimiento.stop(); } catch (error) {}
+      setTimeout(function () {
+        reinicioPendiente = false;
+        if (!quiereEscuchar || hablando || consultaAbierta || modoToqueForzado) return;
+        if (!reconocimiento) return;
+        try {
+          reconocimiento.start();
+          marcarEventoReconocimiento();
+          reinicios += 1;
+          mostrarReinicios();
+          pintarBoton();
+          if (!ES_IOS) estado.textContent = "escuchando...";
+        } catch (error) {}
+      }, 200);
+    }, 3000);
 
     // --- Pantalla encendida ---------------------------------------------------
 
